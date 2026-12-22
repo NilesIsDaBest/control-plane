@@ -96,3 +96,9 @@ def test_trace_and_eval_studio_endpoints(tmp_path: Path) -> None:
     assert hallu.json()["unsupported_count"] == 1
     assert "500" in hallu.json()["verdicts"][1]["missing_numbers"]
 
+    # Verify DELETE removes run and events cleanly
+    del_resp = client.delete(f"/api/runs/{run_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+    assert client.get(f"/api/runs/{run_id}").status_code == 404
+

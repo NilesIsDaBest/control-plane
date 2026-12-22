@@ -214,6 +214,13 @@ class RunStore:
             out.append(d)
         return out
 
+    def delete_run(self, run_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+            self.conn.execute("DELETE FROM run_events WHERE run_id = ?", (run_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
     def close(self) -> None:
         with self._lock:
             self.conn.close()

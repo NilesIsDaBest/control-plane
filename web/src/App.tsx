@@ -12,6 +12,25 @@ import type {
 } from './types';
 
 type Tab = 'console' | 'history' | 'trace' | 'eval' | 'benchmarks';
+type HistoryFilter = 'all' | 'resolved' | 'failed' | 'error' | 'openrouter' | 'demo';
+
+function formatDuration(ms: number): string {
+  if (!ms || ms <= 0) return '—';
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function formatTimeAgo(epochSec: number): string {
+  if (!epochSec) return '—';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
 
 function DiffViewer({ diff }: { diff: string }) {
   if (!diff.trim()) {
@@ -47,6 +66,9 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [bench, setBench] = useState<BenchmarkReport | null>(null);
   const [benchRunning, setBenchRunning] = useState(false);
+  const [healthOnline, setHealthOnline] = useState<boolean>(true);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
+  const [historyQuery, setHistoryQuery] = useState('');
 
   // Live OpenRouter form state
   const [mode, setMode] = useState<'demo' | 'live'>('demo');
@@ -96,6 +118,15 @@ export default function App() {
         if (items.length > 0) setBench(items[0].report);
       })
       .catch(() => {});
+
+    const checkHealth = () => {
+      fetch('/api/health')
+        .then((r) => setHealthOnline(r.ok))
+        .catch(() => setHealthOnline(false));
+    };
+    checkHealth();
+    const timer = window.setInterval(checkHealth, 10_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   const loadTrace = async (id: string) => {
@@ -264,9 +295,46 @@ export default function App() {
     }
   };
 
+  const deleteRun = async (runId: string) => {
+    const res = await fetch(`/api/runs/${runId}`, { method: 'DELETE' });
+    if (res.ok) {
+      setRuns((prev) => prev.filter((r) => r.run_id !== runId));
+      if (traceRunId === runId) {
+        setTraceRunId('');
+        setTrace(null);
+      }
+      if (activeRunId === runId) {
+        setActiveRunId(null);
+        setEvents([]);
+        setReport(null);
+        setActiveStatus('idle');
+      }
+    }
+  };
+
   const totalTokens = events.reduce((acc, e) => acc + e.prompt_tokens + e.completion_tokens, 0);
   const totalLatency = report?.total_latency_ms ?? events.reduce((acc, e) => acc + e.latency_ms, 0);
   const maxSpanLatency = Math.max(1, ...(trace?.spans.map((s) => s.latency_ms) ?? [1]));
+
+  const resolvedTotal = runs.filter((r) => r.status === 'resolved').length;
+  const liveCount = runs.filter((r) => r.mode === 'openrouter').length;
+  const demoCount = runs.filter((r) => r.mode === 'demo').length;
+  const timedRuns = runs.filter((r) => r.total_latency_ms > 0);
+  const avgDurationMs = timedRuns.length
+    ? Math.round(timedRuns.reduce((acc, r) => acc + r.total_latency_ms, 0) / timedRuns.length)
+    : 0;
+  const filteredRuns = runs.filter((r) => {
+    if (historyFilter === 'resolved' && r.status !== 'resolved') return false;
+    if (historyFilter === 'failed' && r.status !== 'failed') return false;
+    if (historyFilter === 'error' && r.status !== 'error') return false;
+    if (historyFilter === 'openrouter' && r.mode !== 'openrouter') return false;
+    if (historyFilter === 'demo' && r.mode !== 'demo') return false;
+    if (historyQuery.trim()) {
+      const q = historyQuery.toLowerCase();
+      return r.run_id.toLowerCase().includes(q) || r.title.toLowerCase().includes(q);
+    }
+    return true;
+  });
 
   return (
     <div className="app-shell">
@@ -299,10 +367,10 @@ export default function App() {
 
         <div className="sidebar-footer">
           <div className="status-row">
-            <span className="status-indicator online" />
-            FastAPI + SSE Connected
+            <span className={`status-indicator ${healthOnline ? 'online' : 'offline'}`} />
+            {healthOnline ? 'FastAPI + SSE Connected' : 'Server Disconnected'}
           </div>
-          <div className="muted">patch-pilot · eval-studio · agent-trace</div>
+          <div className="muted footer-stack">patch-pilot · eval-studio · trace</div>
         </div>
       </aside>
 
@@ -381,9 +449,9 @@ export default function App() {
                 </div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">Tokens · Latency</div>
+                <div className="kpi-label">Tokens · Duration</div>
                 <div className="kpi-value">
-                  {totalTokens} <span className="kpi-sub">· {totalLatency} ms</span>
+                  {totalTokens} <span className="kpi-sub">· {formatDuration(totalLatency)}</span>
                 </div>
               </div>
             </section>
@@ -434,13 +502,59 @@ export default function App() {
             <header className="topbar">
               <div>
                 <h1>Run History</h1>
-                <p className="subtitle">Every PatchPilot execution persisted in SQLite. Click a row to inspect.</p>
+                <p className="subtitle">Every PatchPilot execution persisted in SQLite. Click any row to inspect.</p>
               </div>
               <button className="secondary-btn" onClick={refreshRuns}>Refresh</button>
             </header>
+
+            <section className="kpi-grid">
+              <div className="kpi-card">
+                <div className="kpi-label">Total Runs</div>
+                <div className="kpi-value">{runs.length}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Resolve Rate</div>
+                <div className={`kpi-value ${runs.length && resolvedTotal / runs.length >= 0.5 ? 'risk-low' : 'risk-medium'}`}>
+                  {runs.length ? `${Math.round((resolvedTotal / runs.length) * 100)}%` : '—'}
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Live / Demo</div>
+                <div className="kpi-value">
+                  {liveCount} <span className="kpi-sub">/ {demoCount}</span>
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Avg Duration</div>
+                <div className="kpi-value">{formatDuration(avgDurationMs)}</div>
+              </div>
+            </section>
+
             <section className="card">
-              {runs.length === 0 ? (
-                <div className="empty-box">No runs recorded yet.</div>
+              <div className="filter-bar">
+                <div className="filter-pills">
+                  {(['all', 'resolved', 'failed', 'error', 'openrouter', 'demo'] as HistoryFilter[]).map((f) => (
+                    <button
+                      key={f}
+                      className={historyFilter === f ? 'filter-pill active' : 'filter-pill'}
+                      onClick={() => setHistoryFilter(f)}
+                    >
+                      {f.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  id="history-search"
+                  name="history_search"
+                  className="search-input"
+                  placeholder="Filter by ID or title…"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                />
+              </div>
+
+              {filteredRuns.length === 0 ? (
+                <div className="empty-box">No runs match the current filter.</div>
               ) : (
                 <table className="data-table">
                   <thead>
@@ -451,19 +565,34 @@ export default function App() {
                       <th>Status</th>
                       <th>Attempts</th>
                       <th>Risk</th>
-                      <th>Latency</th>
+                      <th>Duration</th>
+                      <th>When</th>
+                      <th aria-label="Actions" />
                     </tr>
                   </thead>
                   <tbody>
-                    {runs.map((r) => (
+                    {filteredRuns.map((r) => (
                       <tr key={r.run_id} className="clickable" onClick={() => openRun(r.run_id)}>
                         <td className="mono">{r.run_id}</td>
-                        <td>{r.title}</td>
-                        <td>{r.mode}</td>
+                        <td className="title-cell">{r.title}</td>
+                        <td><span className={`mode-badge ${r.mode}`}>{r.mode}</span></td>
                         <td><span className={`state-badge ${r.status}`}>{r.status.toUpperCase()}</span></td>
                         <td>{r.attempts}</td>
                         <td>{r.risk_score}/100</td>
-                        <td>{r.total_latency_ms} ms</td>
+                        <td className="mono">{formatDuration(r.total_latency_ms)}</td>
+                        <td className="muted">{formatTimeAgo(r.created_at)}</td>
+                        <td className="actions-cell">
+                          <button
+                            className="icon-del-btn"
+                            title="Delete run"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteRun(r.run_id).catch(() => {});
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

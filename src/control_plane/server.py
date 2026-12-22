@@ -174,6 +174,12 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Run not found")
         return run
 
+    @app.delete("/api/runs/{run_id}")
+    def delete_run(run_id: str) -> dict[str, Any]:
+        if not store.delete_run(run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"deleted": True, "run_id": run_id}
+
     @app.post("/api/runs/demo")
     async def start_demo_run(req: StartDemoRunRequest) -> dict[str, str]:
         cases = {c.case_id: c for c in build_builtin_cases()}
