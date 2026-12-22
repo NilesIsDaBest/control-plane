@@ -82,3 +82,85 @@ export interface BenchmarkReport {
   cases: BenchmarkCaseResult[];
 }
 
+export interface TraceSpan {
+  step_index: number;
+  agent: string;
+  model: string;
+  status: string;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  detail: string;
+}
+
+export interface TraceBreakdown {
+  agent: string;
+  calls: number;
+  failures: number;
+  total_latency_ms: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface TraceResponse {
+  run_id: string;
+  summary: {
+    total_spans: number;
+    total_latency_ms: number;
+    total_tokens: number;
+    total_cost_usd: number;
+    failure_count: number;
+    retry_storm_detected: boolean;
+    bottleneck_agent: string;
+    breakdowns: TraceBreakdown[];
+    warnings: string[];
+  };
+  spans: TraceSpan[];
+}
+
+export interface PromptVariantSummary {
+  variant: string;
+  pass_rate: number;
+  passed_cases: number;
+  total_cases: number;
+  avg_latency_ms: number;
+  total_tokens: number;
+}
+
+export interface PromptABResponse {
+  baseline: PromptVariantSummary;
+  candidate: PromptVariantSummary;
+  diff: {
+    improved_cases: string[];
+    regressed_cases: string[];
+    pass_rate_delta: number;
+    latency_delta_ms: number;
+    token_delta: number;
+  };
+}
+
+export interface RagMetric {
+  strategy: string;
+  k: number;
+  recall_at_k: number;
+  mrr: number;
+  ndcg_at_k: number;
+  avg_latency_ms: number;
+}
+
+export interface HalluVerdict {
+  claim: string;
+  status: 'supported' | 'weak' | 'unsupported';
+  overlap_score: number;
+  missing_numbers: string[];
+  best_source: string;
+}
+
+export interface HalluResponse {
+  groundedness_score: number;
+  total_claims: number;
+  supported_count: number;
+  weak_count: number;
+  unsupported_count: number;
+  verdicts: HalluVerdict[];
+}

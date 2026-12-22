@@ -15,10 +15,29 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from control_plane.store import RunStore
+from agent_forge.trace.analyzer import analyze_trace
+from agent_forge.trace.schemas import Span
+from eval_studio.hallu.verifier import verify_answer
+from eval_studio.promptlab.cli import _demo_suite as _promptlab_demo_suite
+from eval_studio.promptlab.runner import DemoBackend as PromptDemoBackend
+from eval_studio.promptlab.runner import PromptLabRunner, compare_variants
+from eval_studio.rag.chunking import chunk_fixed, chunk_sentences
+from eval_studio.rag.cli import _demo_corpus as _rag_demo_corpus
+from eval_studio.rag.metrics import evaluate_retriever
+from eval_studio.rag.retrieval import BM25Retriever, HybridRetriever, TFIDFRetriever
 from patch_pilot.benchmarks import build_builtin_cases, run_builtin_benchmark
 from patch_pilot.llm import OpenRouterClient, ScriptedLLMClient
 from patch_pilot.orchestrator import PatchPilot
 from patch_pilot.schemas import IssueSpec, RunEvent
+
+
+class HalluCheckRequest(BaseModel):
+    answer: str
+    sources: dict[str, str]
+
+
+class RagBenchRequest(BaseModel):
+    k: int = 3
 
 
 class StartDemoRunRequest(BaseModel):
@@ -228,6 +247,63 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     @app.get("/api/bench")
     def list_benches() -> list[dict[str, Any]]:
         return store.list_benchmarks()
+
+    @app.get("/api/trace/runs/{run_id}")
+    def trace_run(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        spans = [
+            Span(
+                step_index=ev["seq"],
+                agent=ev["stage"],
+                model=ev.get("model", "local"),
+                status=ev.get("status", "ok"),
+                latency_ms=int(ev.get("latency_ms", 0)),
+                prompt_tokens=int(ev.get("prompt_tokens", 0)),
+                completion_tokens=int(ev.get("completion_tokens", 0)),
+                detail=ev.get("detail", ""),
+            )
+            for ev in run["events"]
+        ]
+        summary = analyze_trace(spans)
+        return {
+            "run_id": run_id,
+            "summary": summary.model_dump(),
+            "spans": [s.model_dump() for s in spans],
+        }
+
+    @app.post("/api/eval/prompt-ab")
+    def run_prompt_ab() -> dict[str, Any]:
+        baseline, candidate, cases = _promptlab_demo_suite()
+        runner = PromptLabRunner(backend=PromptDemoBackend())
+        base_summary = runner.run_variant(baseline, cases)
+        cand_summary = runner.run_variant(candidate, cases)
+        diff = compare_variants(base_summary, cand_summary)
+        return {
+            "baseline": base_summary.model_dump(),
+            "candidate": cand_summary.model_dump(),
+            "diff": diff.model_dump(),
+        }
+
+    @app.post("/api/eval/rag-bench")
+    def run_rag_bench(req: RagBenchRequest = RagBenchRequest()) -> dict[str, Any]:
+        docs, queries = _rag_demo_corpus()
+        fixed_chunks = [c for d in docs for c in chunk_fixed(d, chunk_words=24, overlap_words=6)]
+        sent_chunks = [c for d in docs for c in chunk_sentences(d, sentences_per_chunk=2)]
+        strategies = [
+            ("BM25 (fixed)", BM25Retriever(fixed_chunks)),
+            ("TF-IDF (fixed)", TFIDFRetriever(fixed_chunks)),
+            ("Hybrid RRF (fixed)", HybridRetriever(fixed_chunks)),
+            ("Hybrid RRF (sentences)", HybridRetriever(sent_chunks)),
+        ]
+        metrics = [evaluate_retriever(name, ret, queries, k=req.k).model_dump() for name, ret in strategies]
+        return {"k": req.k, "metrics": metrics}
+
+    @app.post("/api/eval/hallu-check")
+    def run_hallu_check(req: HalluCheckRequest) -> dict[str, Any]:
+        report = verify_answer(req.answer, req.sources)
+        return report.model_dump()
 
     # Serve built Vite frontend if present
     dist_dir = Path(__file__).resolve().parents[2] / "web" / "dist"

@@ -1,7 +1,17 @@
 import { useEffect, useState } from 'react';
-import type { BenchmarkReport, DemoCase, PatchReport, RunEvent, RunListItem } from './types';
+import type {
+  BenchmarkReport,
+  DemoCase,
+  HalluResponse,
+  PatchReport,
+  PromptABResponse,
+  RagMetric,
+  RunEvent,
+  RunListItem,
+  TraceResponse,
+} from './types';
 
-type Tab = 'console' | 'history' | 'benchmarks';
+type Tab = 'console' | 'history' | 'trace' | 'eval' | 'benchmarks';
 
 function DiffViewer({ diff }: { diff: string }) {
   if (!diff.trim()) {
@@ -46,9 +56,29 @@ export default function App() {
   const [targetHint, setTargetHint] = useState('');
   const [patchModel, setPatchModel] = useState('openrouter/free');
 
+  // Trace Flamegraph state
+  const [traceRunId, setTraceRunId] = useState('');
+  const [trace, setTrace] = useState<TraceResponse | null>(null);
+
+  // Eval Studio state
+  const [promptAB, setPromptAB] = useState<PromptABResponse | null>(null);
+  const [ragMetrics, setRagMetrics] = useState<RagMetric[]>([]);
+  const [halluSource, setHalluSource] = useState('Starter plan costs $19 per month with 10000 API calls and 99.9% uptime SLA.');
+  const [halluAnswer, setHalluAnswer] = useState(
+    'Starter plan costs $19 per month with 10000 API calls. Enterprise guarantees 99.99% uptime and 500 free GPUs.'
+  );
+  const [halluReport, setHalluReport] = useState<HalluResponse | null>(null);
+  const [evalBusy, setEvalBusy] = useState<string | null>(null);
+
   const refreshRuns = async () => {
     const res = await fetch('/api/runs');
-    if (res.ok) setRuns(await res.json());
+    if (res.ok) {
+      const data: RunListItem[] = await res.json();
+      setRuns(data);
+      if (!traceRunId && data.length > 0) {
+        setTraceRunId(data[0].run_id);
+      }
+    }
   };
 
   useEffect(() => {
@@ -67,6 +97,19 @@ export default function App() {
       })
       .catch(() => {});
   }, []);
+
+  const loadTrace = async (id: string) => {
+    if (!id) return;
+    setTraceRunId(id);
+    const res = await fetch(`/api/trace/runs/${id}`);
+    if (res.ok) setTrace(await res.json());
+  };
+
+  useEffect(() => {
+    if (tab === 'trace' && traceRunId) {
+      loadTrace(traceRunId).catch(() => {});
+    }
+  }, [tab, traceRunId]);
 
   const connectStream = (runId: string) => {
     const es = new EventSource(`/api/runs/${runId}/stream`);
@@ -110,6 +153,7 @@ export default function App() {
     }
     const data = await res.json();
     setActiveRunId(data.run_id);
+    setTraceRunId(data.run_id);
     connectStream(data.run_id);
   };
 
@@ -138,6 +182,7 @@ export default function App() {
     }
     const data = await res.json();
     setActiveRunId(data.run_id);
+    setTraceRunId(data.run_id);
     connectStream(data.run_id);
   };
 
@@ -146,6 +191,7 @@ export default function App() {
     if (!res.ok) return;
     const data = await res.json();
     setActiveRunId(runId);
+    setTraceRunId(runId);
     setEvents(data.events || []);
     setReport(data.report || null);
     setActiveStatus(
@@ -174,8 +220,53 @@ export default function App() {
     }
   };
 
+  const runPromptAB = async () => {
+    setEvalBusy('prompt');
+    try {
+      const res = await fetch('/api/eval/prompt-ab', { method: 'POST' });
+      if (res.ok) setPromptAB(await res.json());
+    } finally {
+      setEvalBusy(null);
+    }
+  };
+
+  const runRagBench = async () => {
+    setEvalBusy('rag');
+    try {
+      const res = await fetch('/api/eval/rag-bench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ k: 3 }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setRagMetrics(data.metrics || []);
+      }
+    } finally {
+      setEvalBusy(null);
+    }
+  };
+
+  const runHalluCheck = async () => {
+    setEvalBusy('hallu');
+    try {
+      const res = await fetch('/api/eval/hallu-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          answer: halluAnswer,
+          sources: { 'source.md': halluSource },
+        }),
+      });
+      if (res.ok) setHalluReport(await res.json());
+    } finally {
+      setEvalBusy(null);
+    }
+  };
+
   const totalTokens = events.reduce((acc, e) => acc + e.prompt_tokens + e.completion_tokens, 0);
   const totalLatency = report?.total_latency_ms ?? events.reduce((acc, e) => acc + e.latency_ms, 0);
+  const maxSpanLatency = Math.max(1, ...(trace?.spans.map((s) => s.latency_ms) ?? [1]));
 
   return (
     <div className="app-shell">
@@ -184,7 +275,7 @@ export default function App() {
           <div className="brand-dot" />
           <div>
             <div className="brand-name">ControlPlane</div>
-            <div className="brand-sub">PatchPilot Engine</div>
+            <div className="brand-sub">AI Engineering Suite</div>
           </div>
         </div>
 
@@ -194,6 +285,12 @@ export default function App() {
           </button>
           <button className={tab === 'history' ? 'nav-btn active' : 'nav-btn'} onClick={() => setTab('history')}>
             Run History <span className="pill">{runs.length}</span>
+          </button>
+          <button className={tab === 'trace' ? 'nav-btn active' : 'nav-btn'} onClick={() => setTab('trace')}>
+            Trace Flamegraph
+          </button>
+          <button className={tab === 'eval' ? 'nav-btn active' : 'nav-btn'} onClick={() => setTab('eval')}>
+            Eval Studio
           </button>
           <button className={tab === 'benchmarks' ? 'nav-btn active' : 'nav-btn'} onClick={() => setTab('benchmarks')}>
             Benchmarks
@@ -205,7 +302,7 @@ export default function App() {
             <span className="status-indicator online" />
             FastAPI + SSE Connected
           </div>
-          <div className="muted">SQLite persistent store</div>
+          <div className="muted">patch-pilot · eval-studio · agent-trace</div>
         </div>
       </aside>
 
@@ -235,7 +332,13 @@ export default function App() {
 
               {mode === 'demo' ? (
                 <div className="form-row">
-                  <select value={selectedCase} onChange={(e) => setSelectedCase(e.target.value)}>
+                  <select
+                    id="demo-case-select"
+                    name="demo_case"
+                    aria-label="Demo bug case"
+                    value={selectedCase}
+                    onChange={(e) => setSelectedCase(e.target.value)}
+                  >
                     {cases.map((c) => (
                       <option key={c.case_id} value={c.case_id}>
                         {c.case_id} — {c.title}
@@ -248,11 +351,11 @@ export default function App() {
                 </div>
               ) : (
                 <div className="live-grid">
-                  <input placeholder="Target repo path (e.g. D:\projects\my-app)" value={repoPath} onChange={(e) => setRepoPath(e.target.value)} />
-                  <input placeholder="Model (default: openrouter/free)" value={patchModel} onChange={(e) => setPatchModel(e.target.value)} />
-                  <input placeholder="Issue title" value={issueTitle} onChange={(e) => setIssueTitle(e.target.value)} />
-                  <input placeholder="Optional file hint (e.g. src/app.py)" value={targetHint} onChange={(e) => setTargetHint(e.target.value)} />
-                  <textarea placeholder="Bug description & expected behavior…" value={issueDesc} onChange={(e) => setIssueDesc(e.target.value)} rows={2} />
+                  <input id="repo-path" name="repo_path" placeholder="Target repo path (e.g. D:\projects\my-app)" value={repoPath} onChange={(e) => setRepoPath(e.target.value)} />
+                  <input id="patch-model" name="patch_model" placeholder="Model (default: openrouter/free)" value={patchModel} onChange={(e) => setPatchModel(e.target.value)} />
+                  <input id="issue-title" name="issue_title" placeholder="Issue title" value={issueTitle} onChange={(e) => setIssueTitle(e.target.value)} />
+                  <input id="target-hint" name="target_hint" placeholder="Optional file hint (e.g. src/app.py)" value={targetHint} onChange={(e) => setTargetHint(e.target.value)} />
+                  <textarea id="issue-desc" name="issue_desc" placeholder="Bug description & expected behavior…" value={issueDesc} onChange={(e) => setIssueDesc(e.target.value)} rows={2} />
                   <button className="primary-btn" onClick={startLiveRun} disabled={activeStatus === 'running' || !repoPath || !issueTitle}>
                     {activeStatus === 'running' ? 'Running…' : 'Launch Live Run'}
                   </button>
@@ -370,6 +473,237 @@ export default function App() {
           </>
         )}
 
+        {tab === 'trace' && (
+          <>
+            <header className="topbar">
+              <div>
+                <h1>Trace Flamegraph</h1>
+                <p className="subtitle">Powered by <code>agent-trace</code> — latency bottlenecks, retry storms, and estimated token cost.</p>
+              </div>
+              <select
+                id="trace-run-select"
+                name="trace_run_id"
+                aria-label="Select run to trace"
+                value={traceRunId}
+                onChange={(e) => loadTrace(e.target.value)}
+              >
+                {runs.length === 0 && <option value="">No runs yet</option>}
+                {runs.map((r) => (
+                  <option key={r.run_id} value={r.run_id}>
+                    {r.run_id} — {r.title}
+                  </option>
+                ))}
+              </select>
+            </header>
+
+            {trace ? (
+              <>
+                <section className="kpi-grid">
+                  <div className="kpi-card">
+                    <div className="kpi-label">Total Spans</div>
+                    <div className="kpi-value">{trace.summary.total_spans}</div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Bottleneck</div>
+                    <div className="kpi-value mono">{trace.summary.bottleneck_agent}</div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Est. Cost</div>
+                    <div className="kpi-value">${trace.summary.total_cost_usd.toFixed(5)}</div>
+                  </div>
+                  <div className="kpi-card">
+                    <div className="kpi-label">Retry Storm</div>
+                    <div className={`kpi-value ${trace.summary.retry_storm_detected ? 'risk-high' : 'risk-low'}`}>
+                      {trace.summary.retry_storm_detected ? 'YES' : 'NO'}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <h2>Span Flamegraph</h2>
+                  <div className="flame-list">
+                    {trace.spans.map((s) => {
+                      const pct = Math.max(4, Math.round((s.latency_ms / maxSpanLatency) * 100));
+                      return (
+                        <div key={s.step_index} className="flame-row">
+                          <div className="flame-label mono">#{s.step_index} {s.agent}</div>
+                          <div className="flame-track">
+                            <div className={`flame-bar ${s.status}`} style={{ width: `${pct}%` }} title={s.detail}>
+                              {s.latency_ms} ms
+                            </div>
+                          </div>
+                          <div className="flame-tok mono">{s.prompt_tokens + s.completion_tokens} tok</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="card">
+                  <h2>Agent Breakdown</h2>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Stage</th>
+                        <th>Calls</th>
+                        <th>Failures</th>
+                        <th>Latency</th>
+                        <th>Tokens</th>
+                        <th>Est. Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {trace.summary.breakdowns.map((b) => (
+                        <tr key={b.agent}>
+                          <td className="mono">{b.agent}</td>
+                          <td>{b.calls}</td>
+                          <td>{b.failures}</td>
+                          <td>{b.total_latency_ms} ms</td>
+                          <td>{b.total_tokens}</td>
+                          <td>${b.estimated_cost_usd.toFixed(5)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              </>
+            ) : (
+              <section className="card">
+                <div className="empty-box">Run a PatchPilot task first to inspect its trace flamegraph.</div>
+              </section>
+            )}
+          </>
+        )}
+
+        {tab === 'eval' && (
+          <>
+            <header className="topbar">
+              <div>
+                <h1>Eval Studio</h1>
+                <p className="subtitle">Live controls for <code>prompt-lab</code>, <code>rag-bench</code>, and <code>hallu-guard</code>.</p>
+              </div>
+            </header>
+
+            <div className="split-grid">
+              <section className="card">
+                <div className="card-header">
+                  <h2>Prompt A/B Regression</h2>
+                  <button className="primary-btn" onClick={runPromptAB} disabled={evalBusy === 'prompt'}>
+                    {evalBusy === 'prompt' ? 'Running…' : 'Run A/B Diff'}
+                  </button>
+                </div>
+                {promptAB ? (
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Variant</th>
+                        <th>Pass Rate</th>
+                        <th>Passed</th>
+                        <th>Avg Latency</th>
+                        <th>Tokens</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[promptAB.baseline, promptAB.candidate].map((v) => (
+                        <tr key={v.variant}>
+                          <td className="mono">{v.variant}</td>
+                          <td><strong>{(v.pass_rate * 100).toFixed(1)}%</strong></td>
+                          <td>{v.passed_cases}/{v.total_cases}</td>
+                          <td>{v.avg_latency_ms} ms</td>
+                          <td>{v.total_tokens}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <div className="empty-box">Compare <code>v1-loose</code> vs <code>v2-strict-json</code> against deterministic assertions.</div>
+                )}
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <h2>RAG Retrieval Leaderboard</h2>
+                  <button className="primary-btn" onClick={runRagBench} disabled={evalBusy === 'rag'}>
+                    {evalBusy === 'rag' ? 'Running…' : 'Run RagBench'}
+                  </button>
+                </div>
+                {ragMetrics.length > 0 ? (
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Strategy</th>
+                        <th>Recall@3</th>
+                        <th>MRR</th>
+                        <th>NDCG@3</th>
+                        <th>Latency</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ragMetrics.map((m) => (
+                        <tr key={m.strategy}>
+                          <td className="mono">{m.strategy}</td>
+                          <td>{m.recall_at_k.toFixed(3)}</td>
+                          <td>{m.mrr.toFixed(3)}</td>
+                          <td>{m.ndcg_at_k.toFixed(3)}</td>
+                          <td>{m.avg_latency_ms.toFixed(2)} ms</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <div className="empty-box">Benchmark BM25, TF-IDF, and Hybrid RRF chunking strategies.</div>
+                )}
+              </section>
+            </div>
+
+            <section className="card">
+              <div className="card-header">
+                <h2>HalluGuard Groundedness Verifier</h2>
+                <button className="primary-btn" onClick={runHalluCheck} disabled={evalBusy === 'hallu'}>
+                  {evalBusy === 'hallu' ? 'Checking…' : 'Verify Claims'}
+                </button>
+              </div>
+              <div className="live-grid">
+                <div>
+                  <label className="field-label" htmlFor="hallu-source">Source Document</label>
+                  <textarea id="hallu-source" name="hallu_source" rows={3} value={halluSource} onChange={(e) => setHalluSource(e.target.value)} />
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="hallu-answer">LLM Answer to Verify</label>
+                  <textarea id="hallu-answer" name="hallu_answer" rows={3} value={halluAnswer} onChange={(e) => setHalluAnswer(e.target.value)} />
+                </div>
+              </div>
+              {halluReport && (
+                <div style={{ marginTop: 14 }}>
+                  <div className="muted" style={{ marginBottom: 8 }}>
+                    Groundedness Score: <strong>{(halluReport.groundedness_score * 100).toFixed(1)}%</strong> · Supported: {halluReport.supported_count} · Weak: {halluReport.weak_count} · Unsupported: {halluReport.unsupported_count}
+                  </div>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Status</th>
+                        <th>Overlap</th>
+                        <th>Claim</th>
+                        <th>Missing #s</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {halluReport.verdicts.map((v, idx) => (
+                        <tr key={idx}>
+                          <td><span className={`state-badge ${v.status === 'supported' ? 'resolved' : v.status === 'weak' ? 'running' : 'failed'}`}>{v.status.toUpperCase()}</span></td>
+                          <td>{v.overlap_score.toFixed(2)}</td>
+                          <td>{v.claim}</td>
+                          <td className="mono">{v.missing_numbers.join(', ') || '-'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
         {tab === 'benchmarks' && (
           <>
             <header className="topbar">
@@ -444,4 +778,3 @@ export default function App() {
     </div>
   );
 }
-
